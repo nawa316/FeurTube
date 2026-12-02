@@ -139,8 +139,61 @@ object YouTubeScriptBuilder {
                 }
               }
 
+              function hideOpenAppPrompts() {
+                const openAppPhrases = [
+                  'open app',
+                  'open in app',
+                  'open in youtube',
+                  'use app',
+                  'get app',
+                  'get the app',
+                  'get youtube app',
+                  'switch to the youtube app',
+                  'buka di apl',
+                  'buka di aplikasi',
+                  'buka apl',
+                  'buka aplikasi',
+                  'buka di youtube',
+                  'gunakan aplikasi',
+                  'gunakan apl',
+                  'dapatkan aplikasi',
+                  'ouvrir dans l\'appli',
+                  'ouvrir l\'appli',
+                  'abrir en la app',
+                  'abrir app',
+                  'app öffnen'
+                ];
+                const selector = 'a, button, ytm-button-renderer, button-view-model, yt-button-view-model, ytm-open-app-button';
+                const nodes = document.querySelectorAll(selector);
+                for (const el of nodes) {
+                  if (el.getAttribute('data-feurtube-hidden') === '1') continue;
+                  const href = (el.getAttribute('href') || '').toLowerCase();
+                  const isAppHref = href.startsWith('intent://') ||
+                    href.startsWith('market://') ||
+                    href.startsWith('vnd.youtube:') ||
+                    href.includes('play.google.com') ||
+                    href.includes('app_install') ||
+                    href.includes('open_app');
+
+                  let isAppLabel = false;
+                  if (!isAppHref) {
+                    const text = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    const aria = (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                    isAppLabel = (text.length > 0 && text.length <= 40 && openAppPhrases.some(p => text === p || text.includes(p))) ||
+                      (aria.length > 0 && aria.length <= 48 && openAppPhrases.some(p => aria === p || aria.includes(p)));
+                  }
+
+                  if (isAppHref || isAppLabel) {
+                    const target = el.closest('ytm-open-app-button, ytm-button-renderer, button-view-model, yt-button-view-model, .open-app-button, .mobile-topbar-header-endpoint') || el;
+                    target.setAttribute('data-feurtube-hidden', '1');
+                    target.style.setProperty('display', 'none', 'important');
+                  }
+                }
+              }
+
               window.__feurtubeSweep = function() {
                 notifyBridge();
+                hideOpenAppPrompts();
                 handleAds();
                 handleAutoplay();
                 handleShortsLinks();
@@ -164,11 +217,15 @@ object YouTubeScriptBuilder {
               window.addEventListener('yt-navigate-finish', window.__feurtubeSweep);
 
               const observer = new MutationObserver(function() {
+                hideOpenAppPrompts();
                 handleAds();
                 handleAutoplay();
               });
               observer.observe(document.documentElement, { childList: true, subtree: true });
-              setInterval(handleAds, 800);
+              setInterval(function() {
+                hideOpenAppPrompts();
+                handleAds();
+              }, 800);
 
               window.__feurtubeSweep();
             })();
@@ -179,13 +236,23 @@ object YouTubeScriptBuilder {
         val sb = StringBuilder()
 
         // Always hide YouTube's built-in mobile bottom pivot bar (replaced by FeurTube's native bar)
-        // and "Open in YouTube app" upsells.
+        // and "Open in YouTube app" / "Buka di apl" upsells.
         sb.appendLine(
             """
+            [data-feurtube-hidden="1"],
             ytm-pivot-bar-renderer,
             .mobile-topbar-header-endpoint[href*="play.google.com"],
+            .mobile-topbar-header-endpoint[href^="intent://"],
+            a[href^="intent://"],
+            a[href*="play.google.com"],
+            a[href*="app_install"],
             ytm-mealbar-promo-renderer,
             ytm-statement-banner-renderer,
+            ytm-upsell-dialog-renderer,
+            ytm-app-promo-banner-renderer,
+            ytm-banner-promo-renderer,
+            ytm-interstitial-promo-renderer,
+            .open-app-button,
             ytm-open-app-button {
               display: none !important;
             }

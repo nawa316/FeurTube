@@ -69,6 +69,16 @@ class RequestFilterAndScriptTest {
         val cssWithComments = YouTubeScriptBuilder.buildCss(setOf(Surface.COMMENTS), forcePureDark = false)
         assertTrue(cssWithComments.contains("ytm-comment-section-renderer"))
         assertFalse(cssWithComments.contains("ytm-reel-shelf-renderer"))
+
+        val script = YouTubeScriptBuilder.buildInjectionScript(
+            effectiveBlocked = Surface.defaultBlockedSet(),
+            forcePureDark = true,
+            backgroundPlayback = true,
+            shortsBehavior = ShortsBehavior.BLOCK,
+        )
+        assertTrue(script.contains("hideOpenAppPrompts"))
+        assertTrue(script.contains("buka di apl"))
+        assertTrue(script.contains("open app"))
     }
 
     @Test
