@@ -27,10 +27,13 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Decode release keystore (optional)
-        if: ${{ secrets.FEURTUBE_KEYSTORE_BASE64 != '' }}
+        env:
+          FEURTUBE_KEYSTORE_BASE64: ${{ secrets.FEURTUBE_KEYSTORE_BASE64 }}
         run: |
-          echo "${{ secrets.FEURTUBE_KEYSTORE_BASE64 }}" | base64 --decode > release.keystore
-          echo "FEURTUBE_KEYSTORE=$PWD/release.keystore" >> $GITHUB_ENV
+          if [ -n "$FEURTUBE_KEYSTORE_BASE64" ]; then
+            echo "$FEURTUBE_KEYSTORE_BASE64" | base64 --decode > release.keystore
+            echo "FEURTUBE_KEYSTORE=$PWD/release.keystore" >> "$GITHUB_ENV"
+          fi
 
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest --stacktrace

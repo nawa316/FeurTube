@@ -111,13 +111,14 @@ object RequestFilter {
     ): NavigationDecision {
         val uri = parseSafe(rawUrl) ?: return NavigationDecision.Allow
         val host = uri.host?.lowercase() ?: return NavigationDecision.Allow
-        val path = uri.path?.lowercase() ?: "/"
+        val rawPath = uri.path ?: "/"
+        val path = rawPath.lowercase()
 
-        // Convert desktop / youtu.be links into mobile YouTube links cleanly.
+        // Convert desktop / youtu.be links into mobile YouTube links cleanly (preserving video ID case).
         if (host == "youtu.be") {
-            val videoId = path.trim('/').substringBefore('/')
+            val videoId = rawPath.trim('/').substringBefore('/')
             if (videoId.isNotEmpty()) {
-                val query = uri.query?.let { "&$it" } ?: ""
+                val query = uri.rawQuery?.let { "&$it" } ?: ""
                 return NavigationDecision.Redirect("https://m.youtube.com/watch?v=$videoId$query")
             }
         }
@@ -133,10 +134,10 @@ object RequestFilter {
             return evaluateNavigation(normalized, effectiveBlocked, shortsBehavior, landingTab)
         }
 
-        // Shorts URL handling
+        // Shorts URL handling (preserve original case of the video ID).
         if (path == "/shorts" || path.startsWith("/shorts/")) {
             if (Surface.SHORTS in effectiveBlocked) {
-                val videoId = extractShortsId(path)
+                val videoId = extractShortsId(rawPath)
                 if (shortsBehavior == ShortsBehavior.OPEN_AS_VIDEO && videoId != null) {
                     return NavigationDecision.Redirect("https://m.youtube.com/watch?v=$videoId")
                 }
@@ -174,7 +175,12 @@ object RequestFilter {
     }
 
     fun extractShortsId(path: String): String? {
-        val cleaned = path.removePrefix("/shorts/").substringBefore('/').trim()
+        val afterPrefix = if (path.lowercase().startsWith("/shorts/")) {
+            path.substring("/shorts/".length)
+        } else {
+            return null
+        }
+        val cleaned = afterPrefix.substringBefore('/').trim()
         return cleaned.takeIf { it.length >= 6 && it.all { c -> c.isLetterOrDigit() || c == '_' || c == '-' } }
     }
 
