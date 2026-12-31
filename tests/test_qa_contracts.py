@@ -13,11 +13,14 @@ Covers:
 
 from __future__ import annotations
 
+import ast
+import importlib.util
 import pathlib
 import re
+import sys
 import unittest
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 try:
@@ -799,6 +802,422 @@ class TestWorkflowStructuralAndDagContracts(unittest.TestCase):
             "release": {"needs": [], "raw_block": "if: needs.prepare.outputs.version != ''"},
         }
         self.assertTrue(any("without declaring needs: prepare" in e for e in validate_needs_dag(expr_jobs)))
+
+
+# ---------------------------------------------------------------------------
+# Helpers for Automated Post-PR Build & Release APK Workflow (proj-f55f268c)
+# ---------------------------------------------------------------------------
+
+SCRIPTS_DIR = REPO_ROOT / ".github" / "scripts"
+RESOLVE_RELEASE_SCRIPT = SCRIPTS_DIR / "resolve_release.py"
+GENERATE_CHANGELOG_SCRIPT = SCRIPTS_DIR / "generate_changelog.py"
+BUILD_WORKFLOW_FILE = WORKFLOWS_DIR / "build.yml"
+RELEASE_WORKFLOW_FILE = WORKFLOWS_DIR / "release.yml"
+APP_BUILD_GRADLE = REPO_ROOT / "app" / "build.gradle.kts"
+UPDATE_CHECKER_KT = APP_MAIN_DIR / "java" / "com" / "feurtube" / "app" / "update" / "UpdateChecker.kt"
+DEPLOYMENT_LOG_DOC = REPO_ROOT / "docs" / "devops" / "DEPLOYMENT_LOG.md"
+
+
+def _load_python_script(script_path: pathlib.Path, module_name: str) -> Any:
+    """Dynamically imports a pure-Python helper script from .github/scripts/."""
+    if not script_path.is_file():
+        raise AssertionError(f"Required CI/CD helper script not found: {script_path.relative_to(REPO_ROOT)}")
+    spec = importlib.util.spec_from_file_location(module_name, script_path)
+    if spec is None or spec.loader is None:
+        raise AssertionError(f"Unable to create module spec for {script_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _update_checker_parse_semver(raw: str) -> List[int]:
+    """Exact Python mirror of UpdateChecker.kt `parseSemver(raw: String)`."""
+    clean = raw.strip()
+    if clean.startswith(("v", "V")):
+        clean = clean[1:]
+    clean = clean.split("-", 1)[0]
+    parts: List[int] = []
+    for part in clean.split("."):
+        try:
+            parts.append(int(part))
+        except ValueError:
+            parts.append(0)
+    return parts
+
+
+def _update_checker_is_newer(remote_tag: str, local_version: str) -> bool:
+    """Exact Python mirror of UpdateChecker.kt `isNewerVersion(remoteTag, localVersion)`."""
+    remote_parts = _update_checker_parse_semver(remote_tag)
+    local_parts = _update_checker_parse_semver(local_version)
+    length = max(len(remote_parts), len(local_parts))
+    for i in range(length):
+        r = remote_parts[i] if i < len(remote_parts) else 0
+        l = local_parts[i] if i < len(local_parts) else 0
+        if r != l:
+            return r > l
+    return False
+
+
+class TestReleaseWorkflowAcceptanceCriteria(unittest.TestCase):
+    """Independent QA verification for AC-01..AC-06 (Automated Post-PR Build & Release APK)."""
+
+    def test_release_ac01_post_pr_merge_trigger_and_guard(self) -> None:
+        content = RELEASE_WORKFLOW_FILE.read_text(encoding="utf-8")
+
+        # Must configure pull_request closed trigger on main & master
+        self.assertRegex(
+            content,
+            r"(?ms)^on:\s*.*?^\s{2}pull_request:\s*.*?^\s{4}types:\s*\[?\s*closed\s*\]?",
+            "release.yml must trigger on pull_request types: [closed] (AC-01)",
+        )
+        self.assertRegex(
+            content,
+            r"(?ms)^\s{2}pull_request:.*?branches:.*?main.*?master",
+            "release.yml pull_request trigger must target main and master branches (AC-01)",
+        )
+        # Must preserve manual tag push and workflow_dispatch triggers
+        self.assertRegex(content, r"(?ms)^\s{2}push:\s*\n\s{4}tags:\s*.*?'v\*'", "release.yml must preserve push tag v*")
+        self.assertRegex(content, r"(?m)^\s{2}workflow_dispatch:", "release.yml must preserve workflow_dispatch")
+        # Must explicitly guard against unmerged PRs
+        self.assertIn(
+            "github.event.pull_request.merged",
+            content,
+            "release.yml must explicitly evaluate github.event.pull_request.merged (AC-01)",
+        )
+
+    def test_release_ac02_two_job_dag_and_least_privilege_permissions(self) -> None:
+        build_text = BUILD_WORKFLOW_FILE.read_text(encoding="utf-8")
+        release_text = RELEASE_WORKFLOW_FILE.read_text(encoding="utf-8")
+
+        jobs = parse_workflow_jobs(release_text)
+        self.assertEqual(
+            set(jobs.keys()),
+            {"prepare", "release"},
+            f"release.yml must define exact 2-job architecture (prepare -> release), got: {sorted(jobs.keys())}",
+        )
+        self.assertEqual(jobs["prepare"]["needs"], [], "prepare job must have no needs dependencies")
+        self.assertEqual(jobs["release"]["needs"], ["prepare"], "release job must declare needs: prepare")
+        self.assertEqual(validate_needs_dag(jobs), [], "release.yml DAG must be valid")
+
+        # Least-privilege permissions
+        self.assertRegex(build_text, r"(?m)^permissions:\s*\n\s+contents:\s*read\b")
+        self.assertNotIn("contents: write", build_text)
+        self.assertRegex(release_text, r"(?m)^permissions:\s*\n\s+contents:\s*read\b")
+        prepare_raw = str(jobs["prepare"].get("raw_block", ""))
+        release_raw = str(jobs["release"].get("raw_block", ""))
+        self.assertFalse(
+            "contents: write" in prepare_raw or "'contents': 'write'" in prepare_raw,
+            "prepare job must NOT escalate to contents: write (AC-02)",
+        )
+        self.assertTrue(
+            "contents: write" in release_raw or "'contents': 'write'" in release_raw,
+            "release job must scope contents: write at job level (AC-02)",
+        )
+
+        # Concurrency policies
+        self.assertRegex(
+            build_text,
+            r"(?m)^concurrency:\s*\n\s+group:\s*build-\$\{\{\s*github\.workflow\s*\}\}-\$\{\{\s*github\.ref\s*\}\}\s*\n\s+cancel-in-progress:\s*true\b",
+        )
+        self.assertRegex(
+            release_text,
+            r"(?m)^concurrency:\s*\n\s+group:\s*release-\$\{\{\s*github\.workflow\s*\}\}-\$\{\{\s*github\.ref\s*\}\}\s*\n\s+cancel-in-progress:\s*false\b",
+        )
+
+    def test_release_ac03_deterministic_semver_resolution_and_update_checker_compat(self) -> None:
+        mod = _load_python_script(RESOLVE_RELEASE_SCRIPT, "qa_resolve_release")
+
+        gradle_text = APP_BUILD_GRADLE.read_text(encoding="utf-8")
+        base_ver = mod.parse_version_name(gradle_text)
+        self.assertRegex(base_ver, r"^\d+\.\d+\.\d+$", "parse_version_name must extract X.Y.Z from app/build.gradle.kts")
+
+        # First PR merge when base tag does not exist yet
+        first = mod.resolve_release(
+            "pull_request",
+            pr_merged=True,
+            base_version=base_ver,
+            existing_tags=(),
+            merge_commit_sha="1111111",
+            base_ref="main",
+        )
+        self.assertTrue(first.should_release)
+        self.assertEqual(first.version, base_ver)
+        self.assertEqual(first.tag, f"v{base_ver}")
+        self.assertFalse(first.is_prerelease)
+        self.assertEqual(first.target_ref, "1111111")
+
+        # Manual tag push (stable and prerelease)
+        stable_push = mod.resolve_release("push", ref_name="v0.2.0", github_sha="2222222")
+        self.assertTrue(stable_push.should_release)
+        self.assertEqual(stable_push.tag, "v0.2.0")
+        self.assertFalse(stable_push.is_prerelease)
+
+        pre_push = mod.resolve_release("push", ref_name="v0.2.0-rc.1", github_sha="3333333")
+        self.assertTrue(pre_push.should_release)
+        self.assertEqual(pre_push.tag, "v0.2.0-rc.1")
+        self.assertTrue(pre_push.is_prerelease, "Prerelease tags must set is_prerelease=True for UpdateChecker.kt")
+
+        # Cross-contract check against UpdateChecker.kt
+        update_checker_src = UPDATE_CHECKER_KT.read_text(encoding="utf-8")
+        self.assertIn("/releases/latest", update_checker_src)
+        self.assertIn("fun isNewerVersion", update_checker_src)
+        bumped = mod.resolve_release(
+            "pull_request",
+            pr_merged=True,
+            base_version=base_ver,
+            existing_tags=(f"v{base_ver}",),
+            merge_commit_sha="4444444",
+        )
+        self.assertTrue(
+            _update_checker_is_newer(bumped.tag, base_ver),
+            f"Auto-bumped tag {bumped.tag} must be detected as newer than {base_ver} by UpdateChecker.kt",
+        )
+
+    def test_release_ac04_verification_gate_order_and_artifact_integrity(self) -> None:
+        release_text = RELEASE_WORKFLOW_FILE.read_text(encoding="utf-8")
+        jobs = parse_workflow_jobs(release_text)
+        self.assertIn("release", jobs)
+        release_block = str(jobs["release"].get("raw_block", ""))
+
+        # Strict gate order inside release job
+        idx_static = release_block.find("python3 -m unittest discover -s tests -v")
+        idx_unit = release_block.find("./gradlew testDebugUnitTest")
+        idx_apk = release_block.find("./gradlew assembleRelease")
+        idx_changelog = release_block.find("generate_changelog.py")
+        idx_publish = release_block.find("softprops/action-gh-release@v2")
+
+        self.assertGreater(idx_static, -1, "release job must run static contract tests")
+        self.assertGreater(idx_unit, idx_static, "testDebugUnitTest must run after static contract tests")
+        self.assertGreater(idx_apk, idx_unit, "assembleRelease must run after testDebugUnitTest")
+        self.assertGreater(idx_changelog, idx_apk, "generate_changelog.py must run after assembleRelease")
+        self.assertGreater(idx_publish, idx_changelog, "action-gh-release must run after changelog & artifacts")
+
+        self.assertIn("-Pfeurtube.repo=${{ github.repository }}", release_block)
+        self.assertIn("needs.prepare.outputs.tag", release_block)
+        self.assertIn(".sha256", release_block)
+
+        # Verify generate_changelog.py puts PR highlight within UpdateChecker.kt's 400-char preview window
+        chg = _load_python_script(GENERATE_CHANGELOG_SCRIPT, "qa_generate_changelog")
+        notes = chg.build_changelog(
+            tag="v0.1.2",
+            pr_number="42",
+            pr_title="Automate post-PR APK release workflow",
+            pr_author="nawa316",
+            commits=["ci: add post-PR release pipeline", "test: add DAG negative tests"],
+            apk_filename="FeurTube-v0.1.2.apk",
+            sha256="a" * 64,
+        )
+        preview = notes.strip()[:400]
+        self.assertIn("#42", preview, "Merged PR number must appear within first 400 chars for UpdateChecker.kt")
+        self.assertIn("Automate post-PR APK release workflow", preview)
+        self.assertIn("a" * 64, notes)
+        self.assertIn("FeurTube-v0.1.2.apk", notes)
+
+    def test_release_ac05_keystore_optionality_trusted_checkout_and_secret_hygiene(self) -> None:
+        release_text = RELEASE_WORKFLOW_FILE.read_text(encoding="utf-8")
+
+        # Keystore decode must be optional and guarded
+        self.assertIn('if [ -n "$FEURTUBE_KEYSTORE_BASE64" ]', release_text)
+        self.assertNotRegex(release_text, r"echo\s+.*\$\{\{\s*secrets\.")
+
+        # Must never checkout untrusted PR head ref/sha
+        self.assertNotIn("github.event.pull_request.head.sha", release_text)
+        self.assertNotIn("github.event.pull_request.head.ref", release_text)
+        self.assertIn("github.event.pull_request.base.ref", release_text)
+
+        # Untrusted PR metadata must not be interpolated inside shell `run:` commands
+        for untrusted in ("github.event.pull_request.title", "github.event.pull_request.user.login"):
+            for line in release_text.splitlines():
+                if untrusted in line:
+                    self.assertRegex(
+                        line.strip(),
+                        r"^[A-Z0-9_]+:\s*\$\{\{",
+                        f"Untrusted expression '{untrusted}' must only be passed via env:, not shell run: ({line})",
+                    )
+
+    def test_release_ac06_pure_stdlib_scripts_and_deployment_log_contract(self) -> None:
+        stdlib_names = set(sys.stdlib_module_names)
+        for script_path in (RESOLVE_RELEASE_SCRIPT, GENERATE_CHANGELOG_SCRIPT):
+            self.assertTrue(
+                script_path.is_file(),
+                f"Expected pure-Python helper script at {script_path.relative_to(REPO_ROOT)}",
+            )
+            tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        self.assertIn(top, stdlib_names, f"Non-stdlib import '{top}' in {script_path.name}")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    top = node.module.split(".")[0]
+                    self.assertIn(top, stdlib_names, f"Non-stdlib import '{top}' in {script_path.name}")
+
+        log_text = DEPLOYMENT_LOG_DOC.read_text(encoding="utf-8")
+        for marker in (
+            "resolve_release.py",
+            "generate_changelog.py",
+            "EXECUTED",
+            "AUTOMATED_BY_GITFLOW",
+            "MANUAL_HANDOFF_REQUIRED",
+            "Human Approval Gate #2",
+            "Rollback",
+        ):
+            self.assertIn(marker, log_text, f"DEPLOYMENT_LOG.md missing required marker: {marker}")
+
+
+class TestReleaseWorkflowEdgeCases(unittest.TestCase):
+    """Independent QA verification for EC-01..EC-06 (negative & edge-case scenarios)."""
+
+    def test_release_ec01_unmerged_pr_closed_skips_cleanly(self) -> None:
+        mod = _load_python_script(RESOLVE_RELEASE_SCRIPT, "qa_resolve_release")
+        decision = mod.resolve_release(
+            "pull_request",
+            pr_merged=False,
+            base_version="0.1.1",
+            existing_tags=("v0.1.1",),
+            merge_commit_sha="",
+            base_ref="main",
+        )
+        self.assertFalse(decision.should_release)
+        self.assertEqual(decision.version, "")
+        self.assertEqual(decision.tag, "")
+        self.assertEqual(decision.target_ref, "")
+        self.assertTrue(decision.skip_reason, "Unmerged PR skip must provide a clear skip_reason")
+
+        release_text = RELEASE_WORKFLOW_FILE.read_text(encoding="utf-8")
+        self.assertIn("needs.prepare.outputs.should_release == 'true'", release_text)
+
+    def test_release_ec02_existing_tag_collision_auto_bumps_patch(self) -> None:
+        mod = _load_python_script(RESOLVE_RELEASE_SCRIPT, "qa_resolve_release")
+        decision = mod.resolve_release(
+            "pull_request",
+            pr_merged=True,
+            base_version="0.1.1",
+            existing_tags=("v0.1.0", "v0.1.1", "v0.1.2", "v0.1.5-rc.1"),
+            merge_commit_sha="deadbeef",
+        )
+        self.assertTrue(decision.should_release)
+        self.assertEqual(decision.version, "0.1.3")
+        self.assertEqual(decision.tag, "v0.1.3")
+        self.assertFalse(decision.is_prerelease)
+        self.assertTrue(_update_checker_is_newer(decision.tag, "0.1.2"))
+        self.assertTrue(_update_checker_is_newer(decision.tag, "0.1.1"))
+
+    def test_release_ec03_empty_keystore_fallback_contract(self) -> None:
+        release_text = RELEASE_WORKFLOW_FILE.read_text(encoding="utf-8")
+        gradle_text = APP_BUILD_GRADLE.read_text(encoding="utf-8")
+
+        self.assertRegex(
+            release_text,
+            r'if\s+\[\s+-n\s+"\$FEURTUBE_KEYSTORE_BASE64"\s+\];\s+then[\s\S]*?base64\s+--decode\s+>\s+release\.keystore',
+            "Keystore decoding must only write release.keystore when FEURTUBE_KEYSTORE_BASE64 is non-empty",
+        )
+        self.assertIn('signingConfigs.getByName("debug")', gradle_text)
+
+    def test_release_ec04_workflow_dispatch_empty_valid_invalid_and_duplicate_version(self) -> None:
+        mod = _load_python_script(RESOLVE_RELEASE_SCRIPT, "qa_resolve_release")
+
+        # Empty input -> auto-resolution
+        auto_dec = mod.resolve_release(
+            "workflow_dispatch",
+            base_version="0.1.1",
+            existing_tags=("v0.1.1",),
+            input_version="",
+            input_prerelease=False,
+            github_sha="abc123",
+        )
+        self.assertTrue(auto_dec.should_release)
+        self.assertEqual(auto_dec.tag, "v0.1.2")
+
+        # Valid unused manual input
+        manual_dec = mod.resolve_release(
+            "workflow_dispatch",
+            base_version="0.1.1",
+            existing_tags=("v0.1.1",),
+            input_version="0.2.0",
+            input_prerelease=False,
+            github_sha="abc123",
+        )
+        self.assertTrue(manual_dec.should_release)
+        self.assertEqual(manual_dec.tag, "v0.2.0")
+        self.assertFalse(manual_dec.is_prerelease)
+
+        # Valid prerelease manual input
+        pre_dec = mod.resolve_release(
+            "workflow_dispatch",
+            base_version="0.1.1",
+            existing_tags=("v0.1.1",),
+            input_version="v0.2.0-beta.1",
+            input_prerelease=False,
+            github_sha="abc123",
+        )
+        self.assertTrue(pre_dec.should_release)
+        self.assertEqual(pre_dec.tag, "v0.2.0-beta.1")
+        self.assertTrue(pre_dec.is_prerelease)
+
+        # Invalid SemVer strings -> fail fast
+        for bad_ver in ("not-a-semver", "v1.2", "01.2.3", "1.2.3; echo pwned", "v1.2.3 "):
+            with self.assertRaises(ValueError, msg=f"Invalid version '{bad_ver}' must raise ValueError"):
+                mod.resolve_release(
+                    "workflow_dispatch",
+                    base_version="0.1.1",
+                    existing_tags=(),
+                    input_version=bad_ver,
+                    github_sha="abc123",
+                )
+
+        # Duplicate tag on manual workflow_dispatch -> fail fast
+        with self.assertRaises(ValueError, msg="Duplicate manual version tag must fail fast"):
+            mod.resolve_release(
+                "workflow_dispatch",
+                base_version="0.1.1",
+                existing_tags=("v0.1.1",),
+                input_version="v0.1.1",
+                github_sha="abc123",
+            )
+
+    def test_release_ec05_changelog_special_chars_and_empty_commits(self) -> None:
+        chg = _load_python_script(GENERATE_CHANGELOG_SCRIPT, "qa_generate_changelog")
+        hostile_title = 'Fix `backtick` $(whoami) <script>"quote"</script>\nInjected line\r\n'
+        notes = chg.build_changelog(
+            tag="v0.1.4",
+            pr_number="99",
+            pr_title=hostile_title,
+            pr_author="user`name",
+            commits=[],
+            apk_filename="FeurTube-v0.1.4.apk",
+            sha256="b" * 64,
+        )
+        first_line = notes.splitlines()[0]
+        self.assertIn("#99", first_line)
+        self.assertNotIn("`", first_line, "Backticks in PR metadata must be sanitized")
+        self.assertNotIn("<script>", first_line, "Angle brackets in PR metadata must be sanitized")
+        self.assertIn("Maintenance release", notes, "Empty commit list must fall back cleanly")
+        self.assertLessEqual(len(first_line), 400)
+
+    def test_release_ec06_negative_dag_and_zero_duplicate_steps(self) -> None:
+        # 3-node cycle negative test
+        cycle3 = {
+            "prepare": {"needs": ["publish"], "raw_block": ""},
+            "build": {"needs": ["prepare"], "raw_block": ""},
+            "publish": {"needs": ["build"], "raw_block": ""},
+        }
+        self.assertTrue(any("Cycle detected" in e for e in validate_needs_dag(cycle3)))
+
+        # Dangling needs.<job>.* expression to nonexistent job
+        missing_ref = {
+            "release": {"needs": [], "raw_block": "tag_name: ${{ needs.ghost.outputs.tag }}"},
+        }
+        self.assertTrue(any("Dangling expression reference" in e for e in validate_needs_dag(missing_ref)))
+
+        # Validate all real workflows have valid DAG and no duplicate step names
+        for wf in sorted(WORKFLOWS_DIR.glob("*.yml")):
+            jobs = parse_workflow_jobs(wf.read_text(encoding="utf-8"))
+            self.assertEqual(validate_needs_dag(jobs), [], f"Invalid DAG in {wf.name}")
+            for job_id, meta in jobs.items():
+                names = list(meta.get("step_names", []))  # type: ignore[arg-type]
+                self.assertEqual(len(names), len(set(names)), f"Duplicate step names in {wf.name}:{job_id}")
 
 
 if __name__ == "__main__":
