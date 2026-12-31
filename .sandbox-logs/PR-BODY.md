@@ -1,37 +1,39 @@
-## Ringkasan Perubahan (`proj-95644965`)
+## Ringkasan Perubahan (`proj-f55f268c`)
 
-**Brief:** halo, selamat pagi menuju siang, disini ada konteks project baru yaitu feurtube, disini mirip dengan feurtok yang untuk tiktok, bedanya disini untuk youtube agar tidak doomscrolling dan lebih terkontrol, untuk tasknya adalah disini ketika vidro sedang diputar tidak boleh auto matikan layar, harus tetap hidup kecuali memang tombol powernya ditekan oleh pengguna untuk mematikan layar (videonya tetap jalan walaupun mati layarnya)
+**Brief:** Peningkatan workflow CI/CD build & release APK otomatis pasca-merge Pull Request (2-job prepare -> release) + 36/36 static contract tests.
 
 - **Base Branch:** `main`
-- **Feature Branch:** `feat/feurtube-95644965`
-- **Tim Pelaksana:** architectx1, mobilex1, qa-testerx1, devopsx1
+- **Feature Branch:** `feat/feurtube-f55f268c`
+- **Tim Pelaksana:** architectx1, devopsx1, qa-testerx1
 
 ## Catatan PM Sign-Off
-Final PM Sign-off disetujui (APPROVED). Fitur Dynamic Keep-Screen-On During Active Video Playback di FeurTube memenuhi seluruh AC-01..AC-06 dan EC-01..EC-06 di PRD.md, lulus 23/23 static contract tests (0.025s, 0 bug), dan dilengkapi CI/CD hardening serta Live-Staging Smoke Matrix perangkat fisik untuk Gate #2.
+36/36 static contract tests PASS setelah perbaikan assertion dual-mode PyYAML pada tests/test_qa_contracts.py:912.
 
 ## Daftar File yang Diubah (`git diff --stat`)
 ```text
-.github/workflows/build.yml                        |  10 +
- .github/workflows/release.yml                      |  11 +-
- .sandbox-logs/qa_verification-qa-tester.log        |  27 +
- .sandbox-logs/release_prep-devops.log              |  33 +
- PRD.md                                             |  98 +++
- app/src/main/java/com/feurtube/app/MainActivity.kt |  33 +-
- .../feurtube/app/core/PlaybackWakeController.kt    |  97 +++
- .../com/feurtube/app/core/YouTubeScriptBuilder.kt  |  38 +
- .../main/java/com/feurtube/app/web/FeurWebView.kt  |   6 +
- .../app/core/PlaybackWakeControllerTest.kt         | 168 +++++
- .../app/core/RequestFilterAndScriptTest.kt         |  16 +
- docs/ARCHITECTURE.md                               | 189 +++++
- docs/devops/DEPLOYMENT_LOG.md                      |  63 ++
- docs/qa/QA_REPORT_KEEP_SCREEN_ON.md                |  62 ++
- tests/test_devops_contracts.py                     | 216 ++++++
- tests/test_qa_contracts.py                         | 805 +++++++++++++++++++++
- 16 files changed, 1870 insertions(+), 2 deletions(-)
+.../__pycache__/generate_changelog.cpython-314.pyc | Bin 0 -> 10499 bytes
+ .../__pycache__/resolve_release.cpython-314.pyc    | Bin 0 -> 14103 bytes
+ .github/scripts/generate_changelog.py              | 185 +++++++++
+ .github/scripts/resolve_release.py                 | 269 +++++++++++++
+ .github/workflows/release.yml                      |  69 +++-
+ .sandbox-logs/PR-BODY.md                           |  38 ++
+ .sandbox-logs/deploy_prod-devops.log               | 180 +++++++++
+ .sandbox-logs/qa_verification-qa-tester.log        |  23 +-
+ PRD.md                                             | 105 ++---
+ docs/ARCHITECTURE.md                               | 179 ++++++++-
+ docs/devops/DEPLOYMENT_LOG.md                      |  78 ++--
+ docs/qa/QA_REPORT_RELEASE_WORKFLOW.md              |  92 +++++
+ docs/retrospective/POSTMORTEM_KEEP_SCREEN_ON.md    |  61 +++
+ docs/retrospective/POSTMORTEM_RELEASE_WORKFLOW.md  |   1 +
+ .../test_devops_contracts.cpython-314.pyc          | Bin 0 -> 14968 bytes
+ .../__pycache__/test_qa_contracts.cpython-314.pyc  | Bin 0 -> 77076 bytes
+ tests/test_devops_contracts.py                     |  15 +
+ tests/test_qa_contracts.py                         | 421 ++++++++++++++++++++-
+ 18 files changed, 1598 insertions(+), 118 deletions(-)
 ```
 
 ## Checklist Verifikasi
-- [x] Implementasi dikerjakan di branch terisolasi (`feat/feurtube-95644965`)
+- [x] Implementasi dikerjakan di branch terisolasi (`feat/feurtube-f55f268c`)
 - [x] Tersinkronisasi dengan `origin/main` terbaru (bebas merge conflict)
 - [x] Code Review oleh System Architect: **APPROVED**
 - [x] Verifikasi QA Tester: **PASSED**

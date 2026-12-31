@@ -165,4 +165,107 @@ class PlaybackWakeControllerTest {
         assertFalse(controller.onPlaybackStateChanged(false))
         assertEquals(listOf(true, false), emissions)
     }
+
+    @Test
+    fun backgroundServiceStartsWhenEnabledAndPlayingAndStopsOnPauseOrDisable() {
+        val serviceEmissions = mutableListOf<Boolean>()
+        val controller = PlaybackWakeController(onBackgroundServiceChanged = { serviceEmissions.add(it) })
+
+        // Initially disabled, service should not run.
+        assertFalse(controller.shouldRunBackgroundService)
+
+        // Enable background playback while not playing -> no service.
+        assertFalse(controller.onBackgroundPlaybackEnabledChanged(true))
+        assertFalse(controller.shouldRunBackgroundService)
+        assertTrue(serviceEmissions.isEmpty())
+
+        // Start playing -> service starts.
+        assertFalse(controller.onPlaybackStateChanged(true))
+        assertTrue(controller.shouldRunBackgroundService)
+        assertEquals(listOf(true), serviceEmissions)
+
+        // Pause playback -> service stops.
+        assertFalse(controller.onPlaybackStateChanged(false))
+        assertFalse(controller.shouldRunBackgroundService)
+        assertEquals(listOf(true, false), serviceEmissions)
+
+        // Disable background playback while playing -> service remains off.
+        assertFalse(controller.onPlaybackStateChanged(true))
+        assertTrue(controller.shouldRunBackgroundService)
+        assertFalse(controller.onBackgroundPlaybackEnabledChanged(false))
+        assertFalse(controller.shouldRunBackgroundService)
+        assertEquals(listOf(true, false, true, false), serviceEmissions)
+    }
+
+    @Test
+    fun backgroundServiceStopsOnDestroyAndIgnoresEventsAfter() {
+        val serviceEmissions = mutableListOf<Boolean>()
+        val controller = PlaybackWakeController(onBackgroundServiceChanged = { serviceEmissions.add(it) })
+
+        controller.onBackgroundPlaybackEnabledChanged(true)
+        assertFalse(controller.onPlaybackStateChanged(true))
+        assertTrue(controller.shouldRunBackgroundService)
+
+        // Destroy stops service.
+        assertFalse(controller.onDestroy())
+        assertFalse(controller.shouldRunBackgroundService)
+        assertTrue(controller.state.isDestroyed)
+
+        // Post-destroy events are ignored.
+        assertFalse(controller.onBackgroundPlaybackEnabledChanged(true))
+        assertFalse(controller.onPlaybackStateChanged(true))
+        assertFalse(controller.shouldRunBackgroundService)
+
+        assertEquals(listOf(true, false), serviceEmissions)
+    }
+
+    @Test
+    fun ec07_backgroundServiceStopsWhenBlockedOverlayVisible() {
+        val serviceEmissions = mutableListOf<Boolean>()
+        val controller = PlaybackWakeController(onBackgroundServiceChanged = { serviceEmissions.add(it) })
+
+        controller.onBackgroundPlaybackEnabledChanged(true)
+        assertFalse(controller.onPlaybackStateChanged(true))
+        assertTrue(controller.shouldRunBackgroundService)
+
+        assertFalse(controller.onBlockedOverlayVisibilityChanged(true))
+        assertFalse(controller.shouldRunBackgroundService)
+        assertEquals(listOf(true, false), serviceEmissions)
+    }
+
+    @Test
+    fun ec04_backgroundServiceStopsWhenPauseWithoutBackgroundPlayback() {
+        val serviceEmissions = mutableListOf<Boolean>()
+        val controller = PlaybackWakeController(onBackgroundServiceChanged = { serviceEmissions.add(it) })
+
+        controller.onBackgroundPlaybackEnabledChanged(true)
+        assertFalse(controller.onPlaybackStateChanged(true))
+        assertTrue(controller.shouldRunBackgroundService)
+
+        assertFalse(controller.onActivityPaused(backgroundPlayback = false))
+        assertFalse(controller.state.isVideoPlaying)
+        assertFalse(controller.shouldRunBackgroundService)
+        assertEquals(listOf(true, false), serviceEmissions)
+    }
+
+    @Test
+    fun ec05_backgroundServiceStopsWhenVideoEndedWhileScreenOff() {
+        val serviceEmissions = mutableListOf<Boolean>()
+        val controller = PlaybackWakeController(onBackgroundServiceChanged = { serviceEmissions.add(it) })
+
+        controller.onBackgroundPlaybackEnabledChanged(true)
+        controller.onActivityResumed()
+        assertTrue(controller.onPlaybackStateChanged(true))
+        assertTrue(controller.shouldRunBackgroundService)
+
+        // Simulate screen off with background playback preserved.
+        assertFalse(controller.onActivityPaused(backgroundPlayback = true))
+        assertTrue(controller.state.isVideoPlaying)
+        assertTrue(controller.shouldRunBackgroundService)
+
+        // Video ended while screen off.
+        assertFalse(controller.onPlaybackStateChanged(false))
+        assertFalse(controller.shouldRunBackgroundService)
+        assertEquals(listOf(true, false), serviceEmissions)
+    }
 }
