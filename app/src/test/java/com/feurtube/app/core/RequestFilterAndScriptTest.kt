@@ -82,6 +82,22 @@ class RequestFilterAndScriptTest {
     }
 
     @Test
+    fun scriptBuilderIncludesIdempotentPlaybackObserverAndBackgroundHooks() {
+        val script = YouTubeScriptBuilder.buildInjectionScript(
+            effectiveBlocked = Surface.defaultBlockedSet(),
+            forcePureDark = true,
+            backgroundPlayback = true,
+            shortsBehavior = ShortsBehavior.BLOCK,
+        )
+        assertTrue(script.contains("isAnyVideoPlaying"))
+        assertTrue(script.contains("window.__feurtubeSyncPlayback"))
+        assertTrue(script.contains("FeurTubeBridge.onPlaybackStateChanged"))
+        assertTrue(script.contains("'play', 'playing', 'pause', 'ended', 'emptied', 'error', 'abort'"))
+        assertTrue(script.contains("visibilitychange"))
+        assertTrue(script.contains("visibilityState"))
+    }
+
+    @Test
     fun semverComparisonDetectsNewerReleases() {
         assertTrue(UpdateChecker.isNewerVersion("v0.2.0", "0.1.0"))
         assertTrue(UpdateChecker.isNewerVersion("1.0.0", "0.9.9"))

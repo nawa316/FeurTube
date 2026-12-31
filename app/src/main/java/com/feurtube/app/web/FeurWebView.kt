@@ -32,6 +32,7 @@ class FeurWebView @JvmOverloads constructor(
 class FeurTubeJsBridge(
     private val onUrlChangedCallback: (String) -> Unit,
     private val onSurfaceBlockedCallback: (String) -> Unit,
+    private val onPlaybackStateChangedCallback: (Boolean) -> Unit = {},
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -45,5 +46,10 @@ class FeurTubeJsBridge(
     fun onSurfaceBlocked(surfaceKey: String?) {
         if (surfaceKey.isNullOrBlank()) return
         mainHandler.post { onSurfaceBlockedCallback(surfaceKey) }
+    }
+
+    @JavascriptInterface
+    fun onPlaybackStateChanged(playing: Boolean) {
+        mainHandler.post { onPlaybackStateChangedCallback(playing) }
     }
 }

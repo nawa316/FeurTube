@@ -90,6 +90,32 @@ object YouTubeScriptBuilder {
                 } catch (_) {}
               }
 
+              let lastReportedPlaying = null;
+
+              function isAnyVideoPlaying() {
+                const videos = document.querySelectorAll('video');
+                for (const v of videos) {
+                  if (!v.paused && !v.ended && !v.error && v.readyState > 0) {
+                    return true;
+                  }
+                }
+                return false;
+              }
+
+              function syncPlaybackState(force) {
+                try {
+                  const playing = isAnyVideoPlaying();
+                  if (force || playing !== lastReportedPlaying) {
+                    lastReportedPlaying = playing;
+                    if (window.FeurTubeBridge && typeof window.FeurTubeBridge.onPlaybackStateChanged === 'function') {
+                      window.FeurTubeBridge.onPlaybackStateChanged(playing);
+                    }
+                  }
+                } catch (_) {}
+              }
+
+              window.__feurtubeSyncPlayback = syncPlaybackState;
+
               function handleAds() {
                 if (!window.__feurtubeCfg.blockAds) return;
                 const player = document.querySelector('.html5-video-player');
@@ -198,7 +224,17 @@ object YouTubeScriptBuilder {
                 handleAutoplay();
                 handleShortsLinks();
                 handleHomeSurface();
+                syncPlaybackState(false);
               };
+
+              const playbackEvents = ['play', 'playing', 'pause', 'ended', 'emptied', 'error', 'abort'];
+              for (const evt of playbackEvents) {
+                document.addEventListener(evt, function(e) {
+                  if (e && e.target && String(e.target.tagName || '').toUpperCase() === 'VIDEO') {
+                    syncPlaybackState(false);
+                  }
+                }, true);
+              }
 
               // Intercept SPA history changes so blocking applies instantly on soft navigations.
               const origPushState = history.pushState;
@@ -220,11 +256,13 @@ object YouTubeScriptBuilder {
                 hideOpenAppPrompts();
                 handleAds();
                 handleAutoplay();
+                syncPlaybackState(false);
               });
               observer.observe(document.documentElement, { childList: true, subtree: true });
               setInterval(function() {
                 hideOpenAppPrompts();
                 handleAds();
+                syncPlaybackState(false);
               }, 800);
 
               window.__feurtubeSweep();
