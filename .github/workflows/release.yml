@@ -1,10 +1,24 @@
 name: Release FeurTube APK
 
 on:
+  pull_request:
+    types: [closed]
+    branches: [main, master]
   push:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional SemVer override (e.g. v0.1.2 or 0.1.2)'
+        required: false
+        default: ''
+        type: string
+      prerelease:
+        description: 'Mark GitHub Release as prerelease'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -14,7 +28,36 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.resolve.outputs.should_release }}
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+      target_ref: ${{ steps.resolve.outputs.target_ref }}
+      skip_reason: ${{ steps.resolve.outputs.skip_reason }}
+
+    steps:
+      - name: Checkout base repository metadata
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref || github.ref }}
+          fetch-depth: 0
+
+      - name: Resolve release version and eligibility
+        id: resolve
+        env:
+          PR_MERGED: ${{ github.event.pull_request.merged }}
+          PR_MERGE_COMMIT_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease }}
+        run: python3 .github/scripts/resolve_release.py
+
   release:
+    needs: prepare
+    if: ${{ needs.prepare.outputs.should_release == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -22,6 +65,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.target_ref }}
+          fetch-depth: 0
 
       - name: Run static contract tests
         run: python3 -m unittest discover -s tests -v
@@ -54,18 +100,29 @@ jobs:
           FEURTUBE_KEY_PASS: ${{ secrets.FEURTUBE_KEY_PASS }}
         run: ./gradlew assembleRelease -Pfeurtube.repo=${{ github.repository }} --stacktrace
 
-      - name: Prepare release artifacts
+      - name: Prepare release artifacts and changelog
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           APK_SRC=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
-          VERSION="${GITHUB_REF_NAME:-dev}"
-          cp "$APK_SRC" "FeurTube-${VERSION}.apk"
-          sha256sum "FeurTube-${VERSION}.apk" > "FeurTube-${VERSION}.apk.sha256"
+          APK_NAME="FeurTube-${RELEASE_TAG}.apk"
+          cp "$APK_SRC" "$APK_NAME"
+          sha256sum "$APK_NAME" > "${APK_NAME}.sha256"
+          APK_SHA256=$(awk '{print $1}' "${APK_NAME}.sha256")
+          APK_FILENAME="$APK_NAME" APK_SHA256="$APK_SHA256" python3 .github/scripts/generate_changelog.py --output release-notes.md
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: FeurTube ${{ needs.prepare.outputs.tag }}
+          body_path: release-notes.md
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+          target_commitish: ${{ needs.prepare.outputs.target_ref }}
           files: |
             FeurTube-*.apk
             FeurTube-*.apk.sha256

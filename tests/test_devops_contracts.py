@@ -199,6 +199,8 @@ class TestDevOpsWorkflowContracts(unittest.TestCase):
 
         log_text = DEPLOYMENT_LOG.read_text(encoding="utf-8")
         for required_marker in (
+            "resolve_release.py",
+            "generate_changelog.py",
             "EXECUTED",
             "AUTOMATED_BY_GITFLOW",
             "MANUAL_HANDOFF_REQUIRED",
@@ -210,6 +212,19 @@ class TestDevOpsWorkflowContracts(unittest.TestCase):
                 log_text,
                 f"DEPLOYMENT_LOG.md must explicitly document '{required_marker}'",
             )
+
+    def test_release_workflow_two_job_post_pr_architecture_and_helpers(self) -> None:
+        release_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        jobs = _parse_workflow_jobs_and_needs(release_text)
+        self.assertEqual(set(jobs.keys()), {"prepare", "release"})
+        self.assertEqual(jobs["prepare"], [])
+        self.assertEqual(jobs["release"], ["prepare"])
+        self.assertIn("pull_request:", release_text)
+        self.assertIn("types: [closed]", release_text)
+        self.assertIn("github.event.pull_request.merged", release_text)
+        self.assertIn("needs.prepare.outputs.should_release == 'true'", release_text)
+        self.assertTrue((REPO_ROOT / ".github" / "scripts" / "resolve_release.py").is_file())
+        self.assertTrue((REPO_ROOT / ".github" / "scripts" / "generate_changelog.py").is_file())
 
 
 if __name__ == "__main__":
