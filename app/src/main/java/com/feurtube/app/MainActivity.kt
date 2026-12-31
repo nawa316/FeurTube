@@ -44,6 +44,7 @@ import com.feurtube.app.ui.MonochromeTokens
 import com.feurtube.app.ui.SettingsDialog
 import com.feurtube.app.update.UpdateChecker
 import com.feurtube.app.web.FeurTubeJsBridge
+import com.feurtube.app.service.BackgroundPlaybackService
 import com.feurtube.app.web.FeurWebView
 import java.io.ByteArrayInputStream
 
@@ -80,11 +81,21 @@ class MainActivity : AppCompatActivity() {
         timerManager = UnlockTimerManager(store)
         playbackWakeController = PlaybackWakeController(
             onKeepScreenOnChanged = { keepOn -> applyKeepScreenOn(keepOn) },
+            onBackgroundServiceChanged = { shouldRun -> toggleBackgroundPlaybackService(shouldRun) },
         )
+        playbackWakeController.onBackgroundPlaybackEnabledChanged(config.snapshot().backgroundPlayback)
 
         setupWindow()
         buildUi()
         configureWebView()
+        BackgroundPlaybackService.onMediaAction = { action ->
+            runOnUiThread {
+                when (action) {
+                    "play" -> webView.evaluateJavascript("window.__feurtubeMediaAction('play');", null)
+                    "pause" -> webView.evaluateJavascript("window.__feurtubeMediaAction('pause');", null)
+                }
+            }
+        }
         registerBackNavigation()
 
         applyDisplayAndNavConfig()
@@ -114,6 +125,7 @@ class MainActivity : AppCompatActivity() {
         floatingTimerPill.refresh()
         playbackWakeController.onActivityResumed()
         webView.onResume()
+        webView.evaluateJavascript("if (window.__feurtubeNotifyBackgroundTransition) window.__feurtubeNotifyBackgroundTransition(false);", null)
         webView.evaluateJavascript(
             "if (window.__feurtubeSyncPlayback) window.__feurtubeSyncPlayback(true);",
             null,
@@ -124,16 +136,24 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
         val backgroundPlayback = config.snapshot().backgroundPlayback
         playbackWakeController.onActivityPaused(backgroundPlayback = backgroundPlayback)
+        if (backgroundPlayback && playbackWakeController.state.isVideoPlaying) {
+            webView.evaluateJavascript(
+                "if (window.__feurtubeNotifyBackgroundTransition) window.__feurtubeNotifyBackgroundTransition(true);",
+                null,
+            )
+        }
         if (!backgroundPlayback) {
             webView.onPause()
         }
     }
 
     override fun onDestroy() {
+        BackgroundPlaybackService.onMediaAction = null
         playbackWakeController.onDestroy()
         floatingTimerPill.stop()
         webView.removeJavascriptInterface("FeurTubeBridge")
         webView.destroy()
+        BackgroundPlaybackService.stop(this)
         super.onDestroy()
     }
 
@@ -142,6 +162,17 @@ class MainActivity : AppCompatActivity() {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        rootContainer.keepScreenOn = keepOn
+        webView.keepScreenOn = keepOn
+        fullscreenContainer.keepScreenOn = keepOn
+    }
+
+    private fun toggleBackgroundPlaybackService(run: Boolean) {
+        if (run) {
+            BackgroundPlaybackService.start(this)
+        } else {
+            BackgroundPlaybackService.stop(this)
         }
     }
 
@@ -493,6 +524,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 injectFeurTubeScript()
+                webView.evaluateJavascript("if (window.__feurtubeSyncPlayback) window.__feurtubeSyncPlayback(true);", null)
                 if (url != null) {
                     handleSoftUrlChange(url)
                 }
@@ -508,7 +540,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 customView = view
                 customViewCallback = callback
-                chromeContainer.visibility = View.GONE
+                chromeContainer.visibility = View.INVISIBLE
                 fullscreenContainer.addView(
                     view,
                     FrameLayout.LayoutParams(
@@ -674,6 +706,7 @@ class MainActivity : AppCompatActivity() {
     private fun applyDisplayAndNavConfig() {
         val snap = config.snapshot()
         webView.backgroundPlaybackEnabled = snap.backgroundPlayback
+        playbackWakeController.onBackgroundPlaybackEnabledChanged(snap.backgroundPlayback)
         MonochromeTokens.applyGrayscale(rootContainer, snap.grayscale)
         rebuildBottomNavBar()
     }

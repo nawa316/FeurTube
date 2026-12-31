@@ -53,6 +53,9 @@ object YouTubeScriptBuilder {
                 if (typeof window.__feurtubeSweep === 'function') {
                   window.__feurtubeSweep();
                 }
+                if (typeof window.__feurtubeSyncPlayback === 'function') {
+                  window.__feurtubeSyncPlayback(true);
+                }
                 return;
               }
               window.__feurtubeInstalled = true;
@@ -76,6 +79,26 @@ object YouTubeScriptBuilder {
                   }
                 });
                 document.addEventListener('visibilitychange', function(e) {
+                  if (window.__feurtubeCfg.backgroundPlayback) {
+                    e.stopImmediatePropagation();
+                  }
+                }, true);
+                document.addEventListener('webkitvisibilitychange', function(e) {
+                  if (window.__feurtubeCfg.backgroundPlayback) {
+                    e.stopImmediatePropagation();
+                  }
+                }, true);
+                document.addEventListener('pagehide', function(e) {
+                  if (window.__feurtubeCfg.backgroundPlayback) {
+                    e.stopImmediatePropagation();
+                  }
+                }, true);
+                document.addEventListener('blur', function(e) {
+                  if (window.__feurtubeCfg.backgroundPlayback) {
+                    e.stopImmediatePropagation();
+                  }
+                }, true);
+                document.addEventListener('freeze', function(e) {
                   if (window.__feurtubeCfg.backgroundPlayback) {
                     e.stopImmediatePropagation();
                   }
@@ -115,6 +138,69 @@ object YouTubeScriptBuilder {
               }
 
               window.__feurtubeSyncPlayback = syncPlaybackState;
+
+              let userPausedByMediaSession = false;
+              let backgroundTransitioning = false;
+              let autoResumeAttempts = 0;
+              const MAX_AUTO_RESUME_ATTEMPTS = 3;
+              let lastUserInteractionAt = 0;
+
+              window.__feurtubeNotifyBackgroundTransition = function(enteringBackground) {
+                backgroundTransitioning = enteringBackground;
+                if (enteringBackground) {
+                  autoResumeAttempts = 0;
+                }
+              };
+
+              window.__feurtubeMediaAction = function(action) {
+                if (action === 'pause') {
+                  userPausedByMediaSession = true;
+                  const videos = document.querySelectorAll('video');
+                  for (const v of videos) {
+                    if (!v.paused) v.pause();
+                  }
+                } else if (action === 'play') {
+                  userPausedByMediaSession = false;
+                  const videos = document.querySelectorAll('video');
+                  for (const v of videos) {
+                    v.play().catch(() => {});
+                  }
+                }
+              };
+
+              function markUserInteraction() {
+                lastUserInteractionAt = Date.now();
+                userPausedByMediaSession = false;
+              }
+              ['pointerdown', 'touchstart', 'click', 'keydown'].forEach(function(evt) {
+                document.addEventListener(evt, markUserInteraction, true);
+              });
+
+              function attemptAutoResume(video) {
+                if (!window.__feurtubeCfg.backgroundPlayback) return;
+                if (userPausedByMediaSession) return;
+                if (video.ended) return;
+                if (!video.paused) return;
+                if (autoResumeAttempts >= MAX_AUTO_RESUME_ATTEMPTS) return;
+                autoResumeAttempts++;
+                setTimeout(function() {
+                  if (!userPausedByMediaSession && !video.ended && video.paused && window.__feurtubeCfg.backgroundPlayback) {
+                    video.play().catch(function() {});
+                  }
+                }, 150);
+              }
+
+              document.addEventListener('pause', function(e) {
+                if (e.target && String(e.target.tagName || '').toUpperCase() === 'VIDEO') {
+                  const video = e.target;
+                  if (video.ended) return;
+                  if (userPausedByMediaSession) return;
+                  if (!backgroundTransitioning && (Date.now() - lastUserInteractionAt < 1200)) return;
+                  if (backgroundTransitioning) {
+                    attemptAutoResume(video);
+                  }
+                }
+              }, true);
 
               function handleAds() {
                 if (!window.__feurtubeCfg.blockAds) return;
@@ -227,7 +313,7 @@ object YouTubeScriptBuilder {
                 syncPlaybackState(false);
               };
 
-              const playbackEvents = ['play', 'playing', 'pause', 'ended', 'emptied', 'error', 'abort'];
+              const playbackEvents = ['play', 'playing', 'pause', 'ended', 'emptied', 'error', 'abort', 'timeupdate'];
               for (const evt of playbackEvents) {
                 document.addEventListener(evt, function(e) {
                   if (e && e.target && String(e.target.tagName || '').toUpperCase() === 'VIDEO') {

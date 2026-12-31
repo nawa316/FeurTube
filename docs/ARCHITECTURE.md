@@ -354,3 +354,210 @@ def write_github_outputs(decision: ReleaseDecision, output_path: pathlib.Path | 
 3. **SemVer & `UpdateChecker.kt` Alignment (`AC-03`, `EC-02`, `EC-04`):** `resolve_release.py` is stdlib-only, enforces `vX.Y.Z`, auto-bumps patch on collision, fails fast on invalid `workflow_dispatch` input.
 4. **Gate Order & Artifact Integrity (`AC-04`):** `unittest` -> `testDebugUnitTest` -> `assembleRelease` -> `FeurTube-<tag>.apk` + `.sha256` + `release-notes.md` (PR highlight within first 400 chars) -> `softprops/action-gh-release@v2`.
 5. **Security & Secret Hygiene (`AC-05`, `EC-03`, `EC-05`):** Safe base/merge-commit checkout (never untrusted fork head), optional keystore decode with zero secret logging, all PR/input strings passed via `env:` (zero shell injection).
+
+---
+
+## 8. Background Playback & Keep-Screen-On Root-Cause Fix Architecture (`proj-7eb071e7`)
+
+**Status:** Approved for Implementation (`T2`)  
+**Supersedes / Extends:** Section 1–3 (`ADR-001`..`ADR-003`) for v0.1.3+  
+**References:** [PRD.md](../PRD.md) (`AC-01`..`AC-07`, `EC-01`..`EC-07`), [MainActivity.kt](../app/src/main/java/com/feurtube/app/MainActivity.kt), [PlaybackWakeController.kt](../app/src/main/java/com/feurtube/app/core/PlaybackWakeController.kt), [YouTubeScriptBuilder.kt](../app/src/main/java/com/feurtube/app/core/YouTubeScriptBuilder.kt), [FeurWebView.kt](../app/src/main/java/com/feurtube/app/web/FeurWebView.kt)
+
+### 8.1 End-to-End Runtime Pipeline (v0.1.3+)
+
+```text
+m.youtube.com HTML5 <video>
+  │  (capture-phase media events incl. timeupdate + SPA hooks + MutationObserver
+  │   + visibility/webkitvisibilitychange/pagehide/blur/freeze suppression
+  │   + Screen-Off Auto-Resume Guard distinguishing system pause vs user pause)
+  ▼
+YouTubeScriptBuilder.kt (Idempotent observer + force-sync on re-inject/pageFinished/onResume)
+  │  window.FeurTubeBridge.onPlaybackStateChanged(boolean)
+  ▼
+FeurTubeJsBridge (FeurWebView.kt, @JavascriptInterface -> Main Looper, R8 -keep hardened)
+  │  onPlaybackStateChangedCallback(playing)
+  ▼
+PlaybackWakeController (Pure-Kotlin state machine in com.feurtube.app.core — ZERO android.* imports)
+  ├──► onKeepScreenOnChanged(shouldKeepScreenOn)
+  │      └─► MainActivity (UI Thread):
+  │            window.addFlags/clearFlags(FLAG_KEEP_SCREEN_ON)
+  │            + rootContainer.keepScreenOn
+  │            + webView.keepScreenOn
+  │            + fullscreenContainer.keepScreenOn
+  │
+  └──► onBackgroundServiceStateChanged(shouldRunBackgroundService)
+         └─► BackgroundPlaybackService (foregroundServiceType="mediaPlayback")
+               ├─► Notification Channel + MediaStyle Notification (API 26–35 graceful)
+               ├─► android.media.session.MediaSession (Play/Pause -> JS user-pause flag)
+               └─► PowerManager.PARTIAL_WAKE_LOCK (CPU-only, bounded timeout, isHeld guard)
+```
+
+### 8.2 Architecture Decision Records (ADR-008 .. ADR-012)
+
+#### ADR-008: Dual-Layer Keep-Screen-On (`FLAG_KEEP_SCREEN_ON` + View-Level Sync) & JS–Native Desync Fix
+- **Context:** On real Android devices running v0.1.2, two defects caused the screen to sleep during active video playback:
+  1. `MainActivity.onPageStarted()` called `playbackWakeController.onPageNavigationStarted()` (resetting native `isVideoPlaying = false`), while JS retained `lastReportedPlaying = true` and `onPageFinished()` only called `syncPlaybackState(false)`. Consequently, JS never re-sent `onPlaybackStateChanged(true)` after SPA/redirect navigation.
+  2. Relying solely on `window.addFlags(FLAG_KEEP_SCREEN_ON)` without synchronizing `View.keepScreenOn` on the active view hierarchy can be dropped by OEM ROMs when `WebView` switches hardware surfaces (inline <-> fullscreen).
+- **Decision:**
+  1. **Dual-Layer Keep-Screen-On (`MainActivity.applyKeepScreenOn`, `AC-01`, `AC-02`):**
+     Synchronize `WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON` **and** `keepScreenOn` on `rootContainer`, `webView`, and `fullscreenContainer` on the UI thread:
+     ```kotlin
+     private fun applyKeepScreenOn(keepOn: Boolean) {
+         if (keepOn) {
+             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+         } else {
+             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+         }
+         rootContainer.keepScreenOn = keepOn
+         webView.keepScreenOn = keepOn
+         fullscreenContainer.keepScreenOn = keepOn
+     }
+     ```
+     - **Strict Ban on Screen Wake Locks (`AC-03`, `EC-07`):** `SCREEN_BRIGHT_WAKE_LOCK`, `SCREEN_DIM_WAKE_LOCK`, `FULL_WAKE_LOCK`, and `ACQUIRE_CAUSES_WAKEUP` remain **strictly forbidden** anywhere in production code so the physical Power button always turns off the screen immediately.
+     - **Supersedes ADR-001 note on `webView.keepScreenOn`:** Previous ADR-001 avoided `webView.keepScreenOn` *alone* because fullscreen hid `webView`. Synchronizing `FLAG_KEEP_SCREEN_ON` alongside `rootContainer`, `webView`, and `fullscreenContainer` guarantees both inline and fullscreen surfaces stay awake and release atomically.
+  2. **Deterministic JS–Native Force-Sync (`AC-01`, `EC-01`):**
+     - `YouTubeScriptBuilder.kt`: When `window.__feurtubeInstalled` is already `true` (re-injection on `onPageFinished` or settings change), execute `window.__feurtubeSweep()` **and** `window.__feurtubeSyncPlayback(true)` (force-sync).
+     - `YouTubeScriptBuilder.kt`: Include `'timeupdate'` in the capture-phase `<video>` event set (alongside `'play'`, `'playing'`, `'pause'`, `'ended'`, `'emptied'`, `'error'`, `'abort'`) so any `<video>` that began playing before listener attachment immediately reports `true`.
+     - `MainActivity.onPageFinished()`: After `injectFeurTubeScript()`, invoke `webView.evaluateJavascript("if (window.__feurtubeSyncPlayback) window.__feurtubeSyncPlayback(true);", null)`.
+     - `MainActivity.onResume()`: Continue invoking `window.__feurtubeSyncPlayback(true)` after `playbackWakeController.onActivityResumed()`.
+
+#### ADR-009: `BackgroundPlaybackService` (`mediaPlayback` FGS + `MediaSession` + CPU-Only `PARTIAL_WAKE_LOCK`)
+- **Context:** Without a `mediaPlayback` Foreground Service and CPU-only `PARTIAL_WAKE_LOCK`, Android 8–15 throttles WebView's renderer process and puts the CPU into deep-sleep shortly after `Activity.onStop()` when the user presses the Power button, killing background audio playback (`AC-03`).
+- **Decision:** Introduce `app/src/main/java/com/feurtube/app/service/BackgroundPlaybackService.kt` using **Android Framework SDK classes only** (zero new Gradle dependencies):
+  1. **Manifest Contract (`AC-05`, `app/src/main/AndroidManifest.xml`):**
+     - Declare minimal required permissions:
+       - `android.permission.FOREGROUND_SERVICE`
+       - `android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK`
+       - `android.permission.WAKE_LOCK` *(strictly for `PowerManager.PARTIAL_WAKE_LOCK` CPU-only)*
+       - `android.permission.POST_NOTIFICATIONS` *(graceful on API 33–35; denial must not crash per `EC-06`)*
+     - Register `<service android:name=".service.BackgroundPlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" />`.
+     - Preserve `android:usesCleartextTraffic="false"` and `android:allowBackup="false"`.
+  2. **Proactive Foreground Start & Android 12–15 Safety (`AC-04`, `EC-06`):**
+     - Start `BackgroundPlaybackService` proactively while `MainActivity` is in the foreground as soon as `shouldRunBackgroundService` transitions to `true` (`isVideoPlaying && isBackgroundPlaybackEnabled && !isBlockedOverlayVisible && !isDestroyed`). This prevents `ForegroundServiceStartNotAllowedException` on Android 12–15 when the user subsequently presses the Power button.
+     - Wrap `ContextCompat.startForegroundService(...)` and `startForeground(...)` in defensive `try/catch` (`SecurityException`, `IllegalStateException`) so denied `POST_NOTIFICATIONS` (`EC-06`) or OEM background restrictions never crash the app.
+     - On API 29+, promote with `ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK` (via `ServiceCompat.startForeground` or SDK-gated `startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)`).
+  3. **Framework `MediaSession` & Notification Controls (`EC-02`):**
+     - Host `android.media.session.MediaSession(this, "FeurTubePlayback")` with `PlaybackState` (`ACTION_PLAY`, `ACTION_PAUSE`, `ACTION_PLAY_PAUSE`, `ACTION_STOP`) and `Notification.MediaStyle().setMediaSession(mediaSession.sessionToken)`.
+     - Notification channel `feurtube_media_playback` uses `NotificationManager.IMPORTANCE_LOW` (silent, non-intrusive).
+     - Clicking Play/Pause in the notification/MediaSession dispatches to `MainActivity` via a registered callback (`BackgroundPlaybackService.onMediaAction`), invoking JS `window.__feurtubeMediaAction('play' | 'pause')` so a user-triggered Pause marks `userPaused = true` and is never overridden by the screen-off auto-resume guard (`EC-02`).
+  4. **CPU-Only `PARTIAL_WAKE_LOCK` Hygiene (`AC-04`, `EC-07`):**
+     - Acquire ONLY `PowerManager.PARTIAL_WAKE_LOCK` (`setReferenceCounted(false)`) with a bounded safety timeout (`WAKE_LOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000L`, refreshed on start/update while playing — never unbounded `acquire()`).
+     - Always guard release with `if (lock.isHeld) lock.release()` inside `releaseWakeLock()`.
+     - Immediately release `PARTIAL_WAKE_LOCK`, deactivate/release `MediaSession`, call `stopForeground(STOP_FOREGROUND_REMOVE)`, and `stopSelf()` on `ACTION_STOP`, `onTaskRemoved()`, and `onDestroy()`.
+
+#### ADR-010: Extended Pure-Kotlin `PlaybackWakeController` Contract (`AC-06`)
+- **Context:** Both `FLAG_KEEP_SCREEN_ON` and `BackgroundPlaybackService` lifecycle decisions depend on the same playback, Activity lifecycle, overlay, preference, and destroy states. Keeping both decisions in one pure-Kotlin state machine guarantees zero drift and 100% JVM testability.
+- **Decision:** Extend `PlaybackWakeState` and `PlaybackWakeController` in `app/src/main/java/com/feurtube/app/core/PlaybackWakeController.kt` with **zero `android.*` / `androidx.*` imports** and backward-compatible defaults:
+
+```kotlin
+data class PlaybackWakeState(
+    val isVideoPlaying: Boolean = false,
+    val isActivityResumed: Boolean = false,
+    val isBlockedOverlayVisible: Boolean = false,
+    val isFullscreen: Boolean = false,
+    val isBackgroundPlaybackEnabled: Boolean = true,
+    val isDestroyed: Boolean = false,
+) {
+    val shouldKeepScreenOn: Boolean
+        get() = !isDestroyed && isActivityResumed && !isBlockedOverlayVisible && isVideoPlaying
+
+    val shouldRunBackgroundService: Boolean
+        get() = !isDestroyed && isBackgroundPlaybackEnabled && !isBlockedOverlayVisible && isVideoPlaying
+}
+
+class PlaybackWakeController(
+    initialState: PlaybackWakeState = PlaybackWakeState(),
+    private val onKeepScreenOnChanged: (Boolean) -> Unit = {},
+    private val onBackgroundServiceStateChanged: (Boolean) -> Unit = {},
+) {
+    val shouldKeepScreenOn: Boolean
+    val shouldRunBackgroundService: Boolean
+
+    fun onPlaybackStateChanged(playing: Boolean): Boolean
+    fun onActivityResumed(): Boolean
+    fun onActivityPaused(backgroundPlayback: Boolean): Boolean
+    fun onBackgroundPlaybackPreferenceChanged(enabled: Boolean): Boolean
+    fun onBlockedOverlayVisibilityChanged(visible: Boolean): Boolean
+    fun onFullscreenChanged(fullscreen: Boolean): Boolean
+    fun onPageNavigationStarted(): Boolean
+    fun onDestroy(): Boolean
+}
+```
+
+- **State Transition Guarantees:**
+
+| Event | `shouldKeepScreenOn` | `shouldRunBackgroundService` | Covered AC/EC |
+|---|---|---|---|
+| `onPlaybackStateChanged(true)` (resumed, `bg=true`) | `true` | `true` (proactive FGS start) | `AC-01`, `AC-03` |
+| `onPlaybackStateChanged(false)` (pause/ended) | `false` | `false` (FGS stop + wake lock release) | `AC-02`, `AC-04`, `EC-05` |
+| `onActivityPaused(backgroundPlayback = true)` | `false` (clears screen-on flag) | `true` (preserved while playing) | `AC-03`, `EC-02`, `EC-03` |
+| `onActivityPaused(backgroundPlayback = false)` | `false` | `false` (`isVideoPlaying` reset to `false`) | `EC-04` |
+| `onBackgroundPlaybackPreferenceChanged(false)` | Unchanged | `false` (immediate FGS stop) | `AC-04`, `EC-04` |
+| `onBlockedOverlayVisibilityChanged(true)` | `false` | `false` (`isVideoPlaying = false`) | `AC-02`, `EC-07` |
+| `onDestroy()` | `false` | `false` (all subsequent calls no-op) | `AC-04`, `EC-07` |
+
+- Both `onKeepScreenOnChanged` and `onBackgroundServiceStateChanged` are independently deduplicated (`lastEmittedKeepScreenOn`, `lastEmittedBackgroundService`).
+
+#### ADR-011: `FeurWebView` Visibility Protection, JS Screen-Off Auto-Resume Guard, Fullscreen Screen-Off & R8 ProGuard Hardening
+- **Context:** Even with a `mediaPlayback` Foreground Service, Chromium WebView and `m.youtube.com` can pause `<video>` on screen-off due to window/view visibility transitions, `webkitvisibilitychange`/`pagehide`/`blur`/`freeze` events, or fullscreen `SurfaceView` detachment (`EC-02`, `EC-03`). Additionally, `app/proguard-rules.pro` needs explicit class-level retention for `FeurTubeJsBridge` under R8 minify (`AC-05`).
+- **Decision:**
+  1. **`FeurWebView` Triple-Callback Visibility Guard (`app/src/main/java/com/feurtube/app/web/FeurWebView.kt`, `AC-03`):**
+     Override all three visibility hooks when `backgroundPlaybackEnabled == true`:
+     - `onWindowVisibilityChanged(visibility: Int)` -> forward `View.VISIBLE` when `visibility != View.VISIBLE`
+     - `dispatchWindowVisibilityChanged(visibility: Int)` -> forward `View.VISIBLE` when `visibility != View.VISIBLE`
+     - `onVisibilityChanged(changedView: View, visibility: Int)` -> forward `View.VISIBLE` when `visibility != View.VISIBLE`
+  2. **JS Visibility Suppression & Screen-Off Auto-Resume Guard (`YouTubeScriptBuilder.kt`, `AC-03`, `EC-02`, `EC-03`):**
+     - Suppress `visibilitychange`, `webkitvisibilitychange`, `pagehide`, `blur`, and `freeze` in capture phase (`e.stopImmediatePropagation()`) when `window.__feurtubeCfg.backgroundPlayback === true`.
+     - Track user interaction timestamp (`lastUserInteractionAt` on `pointerdown`, `touchstart`, `click`, `keydown`) and explicit MediaSession pause (`userPausedByMediaSession`).
+     - Expose `window.__feurtubeNotifyBackgroundTransition = function(enteringBackground)` (called by `MainActivity.onPause` when `backgroundPlayback && isVideoPlaying`, and cleared on `MainActivity.onResume`) and `window.__feurtubeMediaAction = function(action)` (for MediaSession Play/Pause).
+     - When a `<video>` `pause` event fires while `window.__feurtubeCfg.backgroundPlayback === true`:
+       - If the pause was **user-initiated** (`userPausedByMediaSession` OR recent user interaction within `1200ms` while in foreground) OR `v.ended`, treat it as an intentional pause and sync `false` (do **not** auto-resume — satisfies `EC-02`).
+       - Otherwise, if within the screen-off / background transition window (`inBackgroundTransition` or `Date.now() < backgroundTransitionUntil`, capped at max 3 retries per transition), schedule a short `setTimeout` (`150ms`) to invoke `v.play().catch(() => {})` so Chromium's synthetic surface-loss pause (including fullscreen screen-off per `EC-03`) recovers seamlessly.
+  3. **Fullscreen Screen-Off Resilience (`MainActivity.kt`, `EC-03`):**
+     - In `onShowCustomView`, use `chromeContainer.visibility = View.INVISIBLE` (instead of `View.GONE`) so WebView's layout/JS timers are not aggressively throttled while fullscreen is active, while `fullscreenContainer` covers the full screen cleanly.
+     - In `onPause()`, when `backgroundPlayback == true` and `playbackWakeController.state.isVideoPlaying`, call `webView.evaluateJavascript("if (window.__feurtubeNotifyBackgroundTransition) window.__feurtubeNotifyBackgroundTransition(true);", null)` and do NOT call `webView.onPause()`.
+     - In `onResume()`, call `webView.evaluateJavascript("if (window.__feurtubeNotifyBackgroundTransition) window.__feurtubeNotifyBackgroundTransition(false); if (window.__feurtubeSyncPlayback) window.__feurtubeSyncPlayback(true);", null)`.
+  4. **ProGuard / R8 Hardening (`app/proguard-rules.pro`, `AC-05`):**
+     Add `-keepattributes JavascriptInterface,AnnotationDefault` and `-keep class com.feurtube.app.web.FeurTubeJsBridge { @android.webkit.JavascriptInterface <methods>; }` alongside the existing `-keepclassmembers` rule so R8 never renames or strips `FeurTubeJsBridge` in Release builds.
+  5. **WebView Browser Hygiene Preserved:**
+     Zero changes to `User-Agent`, `CookieManager`, `RequestFilter` host allowlists/blocklists, or Google Sign-In/auth flows.
+
+#### ADR-012: Shared Workflow YAML/DAG Helper (`tests/workflow_dag_utils.py`) & `build.gradle.kts` Follow-Up
+- **Context:** Prior iterations duplicated GitHub Actions YAML/DAG parsing between `tests/test_qa_contracts.py` and `tests/test_devops_contracts.py`, risking test divergence.
+- **Decision:**
+  1. Extract a single shared Dual-Mode (PyYAML + Python 3 stdlib fallback) helper module `tests/workflow_dag_utils.py` exporting `parse_workflow_jobs(text)` and `validate_needs_dag(jobs)`.
+  2. `qa-tester` (`T4`) creates `tests/workflow_dag_utils.py` and updates `tests/test_qa_contracts.py` to import from it; `devops` (`T5`) updates `tests/test_devops_contracts.py` to import from `tests/workflow_dag_utils.py`, eliminating parser duplication.
+  3. **Follow-Up Note (`app/build.gradle.kts`):** `app/build.gradle.kts` remains out-of-scope in `proj-7eb071e7` (no new Gradle dependencies are added). When `app/build.gradle.kts` enters scope in a future iteration, add `-Pfeurtube.versionName` / `-Pfeurtube.versionCode` Gradle property overrides per ADR-007.
+
+---
+
+### 8.3 Updated Surface Compatibility Impact Matrix (`m.youtube.com` — v0.1.3+)
+
+| Surface / Route | Keep-Screen-On (Foreground) | Power Button / Screen-Off (`bg=true`) | Power Button / Screen-Off (`bg=false`) | Regression Risk & Guardrail |
+|---|---|---|---|---|
+| **Watch (Inline)** (`/watch?v=...`) | `FLAG_KEEP_SCREEN_ON` + view `keepScreenOn` active while playing; force-sync on `onPageFinished`/`onResume` (`EC-01`) | Screen turns off immediately; `BackgroundPlaybackService` (`mediaPlayback` FGS + `MediaSession` + `PARTIAL_WAKE_LOCK`) + JS auto-resume guard keep audio playing (`AC-03`, `EC-02`) | FGS not running / stopped, `webView.onPause()`, audio stops (`EC-04`) | Zero screen wake locks; manual pause never overridden by auto-resume guard. |
+| **Watch (Fullscreen)** (`onShowCustomView`) | `FLAG_KEEP_SCREEN_ON` + `fullscreenContainer.keepScreenOn` active; `chromeContainer = INVISIBLE` avoids timer throttling | Screen turns off immediately; `FeurWebView` triple visibility guard + FGS + JS auto-resume guard recover from fullscreen Surface loss (`EC-03`) | FGS stopped, `webView.onPause()`, audio stops (`EC-04`) | Re-syncs keep-screen-on immediately on `onResume()`. |
+| **Subscriptions / Search / Library** | Cleared (`false`) | FGS stopped (`shouldRunBackgroundService == false`), `PARTIAL_WAKE_LOCK` released | FGS stopped, `PARTIAL_WAKE_LOCK` released | SPA hooks + `onPageNavigationStarted()` prevent stale playback flag. |
+| **Home Feed / Blocked Surface** (`blockedOverlay`) | Cleared (`false`) immediately | FGS stopped & `PARTIAL_WAKE_LOCK` released immediately (`EC-07`) | FGS stopped | `onBlockedOverlayVisibilityChanged(true)` resets `isVideoPlaying = false`. |
+| **Google Auth / Sign-In** (`accounts.google.com`, `consent.google.com`) | Cleared (`false`) | No impact on auth flow or cookies | No impact | Zero modifications to UA, cookies, `RequestFilter`, or auth DOM. |
+
+---
+
+### 8.4 Parallel File Ownership Matrix (`proj-7eb071e7`)
+
+| Role | Owned / Modified Files | Boundaries |
+|---|---|---|
+| **Architect (`T1`, `T3`)** | `docs/ARCHITECTURE.md` | ADR-008..ADR-012, contracts, Surface Compatibility Impact Matrix, and `code-review-checklist.md` review. No production feature code. |
+| **Mobile (`T2`)** | `app/src/main/java/com/feurtube/app/service/BackgroundPlaybackService.kt` (new)<br>`app/src/main/java/com/feurtube/app/core/PlaybackWakeController.kt`<br>`app/src/main/java/com/feurtube/app/core/YouTubeScriptBuilder.kt`<br>`app/src/main/java/com/feurtube/app/web/FeurWebView.kt`<br>`app/src/main/java/com/feurtube/app/MainActivity.kt`<br>`app/src/main/AndroidManifest.xml`<br>`app/proguard-rules.pro`<br>`app/src/test/java/com/feurtube/app/core/PlaybackWakeControllerTest.kt`<br>`app/src/test/java/com/feurtube/app/core/RequestFilterAndScriptTest.kt` | Must NOT modify `MonochromeTokens.kt`, `SettingsDialog.kt`, `RequestFilter.kt`, `app/build.gradle.kts`, or `.github/workflows/*`. Must NOT add any screen wake lock (`SCREEN_*_WAKE_LOCK`, `FULL_WAKE_LOCK`, `ACQUIRE_CAUSES_WAKEUP`). |
+| **QA-Tester (`T4`)** | `tests/workflow_dag_utils.py` (new shared helper)<br>`tests/test_qa_contracts.py`<br>`docs/qa/QA_REPORT_KEEP_SCREEN_ON.md` | Updates static contract & behavioral suite for `AC-01`..`AC-07` & `EC-01`..`EC-07` (updating v0.1.1 assertions on `WAKE_LOCK` and `webView.keepScreenOn` to enforce CPU-only `PARTIAL_WAKE_LOCK` + dual-layer sync), and updates Live-Staging Smoke Matrix Gate #2. |
+| **DevOps (`T5`)** | `tests/test_devops_contracts.py`<br>`docs/devops/DEPLOYMENT_LOG.md` | Imports `tests/workflow_dag_utils.py`, aligns Manifest/ProGuard release checks with `FOREGROUND_SERVICE_MEDIA_PLAYBACK` + `PARTIAL_WAKE_LOCK`-only rule, verifies full `python3 -m unittest discover -s tests -v` exit `0`, and updates Gate #2 handoff & rollback log. |
+
+---
+
+### 8.5 Code Review (`T3`) Verification Checklist
+1. **Zero Screen Wake Locks (`AC-03`, `EC-07`):** Confirm zero occurrences of `SCREEN_BRIGHT_WAKE_LOCK`, `SCREEN_DIM_WAKE_LOCK`, `FULL_WAKE_LOCK`, or `ACQUIRE_CAUSES_WAKEUP` across all production `.kt` files.
+2. **Dual-Layer Keep-Screen-On & Force-Sync (`AC-01`, `EC-01`):** `applyKeepScreenOn` updates `FLAG_KEEP_SCREEN_ON` + `rootContainer`/`webView`/`fullscreenContainer`; `onPageFinished`, `onResume`, and script re-injection trigger `__feurtubeSyncPlayback(true)`; `'timeupdate'` listener present.
+3. **`BackgroundPlaybackService` Lifecycle & Leak Hygiene (`AC-04`, `EC-06`):** `foregroundServiceType="mediaPlayback"`, `android:exported="false"`, `MediaSession` integrated, `PARTIAL_WAKE_LOCK` uses bounded timeout + `isHeld` release guard, defensive `try/catch` around `startForegroundService`/`startForeground` for API 31–35 & denied `POST_NOTIFICATIONS`, clean teardown on `ACTION_STOP`/`onTaskRemoved`/`onDestroy`.
+4. **Screen-Off Auto-Resume Guard & Fullscreen Safety (`EC-02`, `EC-03`):** `FeurWebView` overrides `onWindowVisibilityChanged`, `dispatchWindowVisibilityChanged`, and `onVisibilityChanged`; JS suppresses `visibilitychange`, `webkitvisibilitychange`, `pagehide`, `blur`, `freeze`; auto-resume distinguishes manual user pause from system screen-off pause and bounds retries.
+5. **Pure-Kotlin Controller & JVM Unit Tests (`AC-06`):** `PlaybackWakeController.kt` has zero `android.*`/`androidx.*` imports; `PlaybackWakeControllerTest.kt` and `RequestFilterAndScriptTest.kt` cover `AC-01`..`AC-06` and `EC-01`..`EC-07`.
+6. **ProGuard & Security Hardening (`AC-05`):** `app/proguard-rules.pro` keeps `FeurTubeJsBridge` class + `@JavascriptInterface` methods; `AndroidManifest.xml` preserves `usesCleartextTraffic="false"` and `allowBackup="false"`.

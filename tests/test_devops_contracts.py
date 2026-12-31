@@ -7,110 +7,41 @@ Validates:
 - Standard GitHub Actions concurrency matrix (build cancel-in-progress: true, release: false)
 - Least-privilege permissions (top-level contents: read; write escalated only on release job)
 - Verification gate order (static contract tests -> unit tests -> build -> publish)
-- Workflow YAML `needs` DAG integrity across all `.github/workflows/*.yml`
-- Secret hygiene (no plaintext secret logging) & Android manifest/ProGuard release readiness
+- Shared Dual-Mode (PyYAML + stdlib) workflow YAML `needs` DAG integrity (ADR-012)
+- Secret hygiene (no plaintext secret logging)
+- Android 8-15 Manifest, CPU-only PARTIAL_WAKE_LOCK hygiene, screen wake-lock ban,
+  ProGuard/R8 rules, and DEPLOYMENT_LOG.md Gate #2 readiness (ADR-009)
 """
 
 from __future__ import annotations
 
 import pathlib
-import re
+import sys
 import unittest
-from typing import Dict, List, Set
+
+TESTS_DIR = pathlib.Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+
+from workflow_dag_utils import parse_workflow_jobs, validate_needs_dag  # noqa: E402
 
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+REPO_ROOT = TESTS_DIR.parent
+APP_MAIN_DIR = REPO_ROOT / "app" / "src" / "main"
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
 BUILD_WORKFLOW = WORKFLOWS_DIR / "build.yml"
 RELEASE_WORKFLOW = WORKFLOWS_DIR / "release.yml"
-MANIFEST = REPO_ROOT / "app" / "src" / "main" / "AndroidManifest.xml"
+MANIFEST = APP_MAIN_DIR / "AndroidManifest.xml"
+BG_SERVICE = APP_MAIN_DIR / "java" / "com" / "feurtube" / "app" / "service" / "BackgroundPlaybackService.kt"
 PROGUARD = REPO_ROOT / "app" / "proguard-rules.pro"
 DEPLOYMENT_LOG = REPO_ROOT / "docs" / "devops" / "DEPLOYMENT_LOG.md"
 
-
-def _parse_workflow_jobs_and_needs(text: str) -> Dict[str, List[str]]:
-    """Minimal stdlib parser extracting top-level job IDs and their `needs` list."""
-    jobs: Dict[str, List[str]] = {}
-    lines = text.splitlines()
-    in_jobs = False
-    current_job: str | None = None
-    in_needs_list = False
-
-    for line in lines:
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-
-        indent = len(line) - len(line.lstrip(" "))
-        if indent == 0:
-            in_jobs = stripped == "jobs:"
-            current_job = None
-            in_needs_list = False
-            continue
-
-        if not in_jobs:
-            continue
-
-        if indent == 2 and stripped.endswith(":"):
-            current_job = stripped[:-1].strip()
-            jobs[current_job] = []
-            in_needs_list = False
-            continue
-
-        if current_job is None:
-            continue
-
-        if indent == 4:
-            in_needs_list = False
-            if stripped.startswith("needs:"):
-                rest = stripped[len("needs:") :].strip()
-                if not rest:
-                    in_needs_list = True
-                elif rest.startswith("[") and rest.endswith("]"):
-                    items = [
-                        item.strip().strip("'\"")
-                        for item in rest[1:-1].split(",")
-                        if item.strip()
-                    ]
-                    jobs[current_job].extend(items)
-                else:
-                    jobs[current_job].append(rest.strip("'\""))
-        elif in_needs_list and indent >= 6 and stripped.startswith("- "):
-            jobs[current_job].append(stripped[2:].strip().strip("'\""))
-
-    return jobs
-
-
-def _validate_needs_dag(jobs: Dict[str, List[str]]) -> List[str]:
-    """Return list of DAG errors (dangling refs, self-loops, or cycles)."""
-    errors: List[str] = []
-    for job, deps in jobs.items():
-        for dep in deps:
-            if dep == job:
-                errors.append(f"Self-loop in job '{job}'")
-            elif dep not in jobs:
-                errors.append(f"Dangling dependency '{dep}' in job '{job}'")
-
-    visited: Set[str] = set()
-    stack: Set[str] = set()
-
-    def dfs(node: str) -> None:
-        visited.add(node)
-        stack.add(node)
-        for dep in jobs.get(node, []):
-            if dep not in jobs:
-                continue
-            if dep in stack:
-                errors.append(f"Cycle detected involving '{node}' -> '{dep}'")
-            elif dep not in visited:
-                dfs(dep)
-        stack.remove(node)
-
-    for job in jobs:
-        if job not in visited:
-            dfs(job)
-
-    return errors
+FORBIDDEN_SCREEN_WAKE_LOCKS = (
+    "SCREEN_BRIGHT_WAKE_LOCK",
+    "SCREEN_DIM_WAKE_LOCK",
+    "FULL_WAKE_LOCK",
+    "ACQUIRE_CAUSES_WAKEUP",
+)
 
 
 class TestDevOpsWorkflowContracts(unittest.TestCase):
@@ -141,14 +72,21 @@ class TestDevOpsWorkflowContracts(unittest.TestCase):
         )
         self.assertRegex(
             content,
-            r"(?m)^\s{4}permissions:\s*\n\s{6}contents:\s*write\b",
-            "release.yml must escalate `contents: write` only at job scope",
-        )
-        self.assertRegex(
-            content,
             r"(?m)^concurrency:\s*\n\s+group:\s*release-\$\{\{\s*github\.workflow\s*\}\}-\$\{\{\s*github\.ref\s*\}\}\s*\n\s+cancel-in-progress:\s*false\b",
             "release.yml must define standard concurrency group with cancel-in-progress: false",
         )
+        for force_stdlib in (False, True):
+            jobs = parse_workflow_jobs(content, force_stdlib=force_stdlib)
+            self.assertEqual(
+                jobs["prepare"]["permissions"],
+                {},
+                "prepare job must inherit top-level read-only permissions",
+            )
+            self.assertEqual(
+                jobs["release"]["permissions"].get("contents"),
+                "write",
+                "release job must escalate `contents: write` only at job scope",
+            )
 
     def test_gate_order_in_build_and_release_workflows(self) -> None:
         build_text = BUILD_WORKFLOW.read_text(encoding="utf-8")
@@ -173,10 +111,12 @@ class TestDevOpsWorkflowContracts(unittest.TestCase):
         workflow_files = sorted(WORKFLOWS_DIR.glob("*.yml"))
         self.assertGreaterEqual(len(workflow_files), 2, "Expected build.yml and release.yml")
         for wf in workflow_files:
-            jobs = _parse_workflow_jobs_and_needs(wf.read_text(encoding="utf-8"))
-            self.assertTrue(jobs, f"Workflow {wf.name} must define at least one job")
-            errors = _validate_needs_dag(jobs)
-            self.assertEqual(errors, [], f"Invalid DAG in {wf.name}: {errors}")
+            text = wf.read_text(encoding="utf-8")
+            for force_stdlib in (False, True):
+                jobs = parse_workflow_jobs(text, force_stdlib=force_stdlib)
+                self.assertTrue(jobs, f"Workflow {wf.name} must define at least one job")
+                errors = validate_needs_dag(jobs)
+                self.assertEqual(errors, [], f"Invalid DAG in {wf.name}: {errors}")
 
     def test_no_plaintext_secret_logging_in_workflows(self) -> None:
         for wf in sorted(WORKFLOWS_DIR.glob("*.yml")):
@@ -191,20 +131,61 @@ class TestDevOpsWorkflowContracts(unittest.TestCase):
         manifest_text = MANIFEST.read_text(encoding="utf-8")
         self.assertIn('android:usesCleartextTraffic="false"', manifest_text)
         self.assertIn('android:allowBackup="false"', manifest_text)
-        self.assertNotIn("android.permission.WAKE_LOCK", manifest_text)
 
+        # ADR-009: Android 8-15 mediaPlayback Foreground Service & CPU-only PARTIAL_WAKE_LOCK permissions
+        for required_perm in (
+            "android.permission.FOREGROUND_SERVICE",
+            "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+            "android.permission.WAKE_LOCK",
+            "android.permission.POST_NOTIFICATIONS",
+        ):
+            self.assertIn(
+                required_perm,
+                manifest_text,
+                f"AndroidManifest.xml must declare '{required_perm}' per ADR-009",
+            )
+
+        self.assertRegex(
+            manifest_text,
+            r"<service[^>]*android:name=\"\.service\.BackgroundPlaybackService\"[^>]*>",
+            "BackgroundPlaybackService must be registered in AndroidManifest.xml",
+        )
+        self.assertIn('android:exported="false"', manifest_text)
+        self.assertIn('android:foregroundServiceType="mediaPlayback"', manifest_text)
+
+        # ADR-009: CPU-only PARTIAL_WAKE_LOCK hygiene & strict ban on screen wake locks
+        service_text = BG_SERVICE.read_text(encoding="utf-8")
+        self.assertIn("PowerManager.PARTIAL_WAKE_LOCK", service_text)
+        self.assertIn("setReferenceCounted(false)", service_text)
+        self.assertIn("acquire(WAKE_LOCK_TIMEOUT_MS)", service_text)
+        self.assertIn("lock.isHeld", service_text)
+
+        for kt_file in sorted((APP_MAIN_DIR / "java").rglob("*.kt")):
+            src = kt_file.read_text(encoding="utf-8")
+            for forbidden in FORBIDDEN_SCREEN_WAKE_LOCKS:
+                self.assertNotIn(
+                    forbidden,
+                    src,
+                    f"Forbidden screen wake lock '{forbidden}' found in {kt_file.name}",
+                )
+
+        # ProGuard/R8 rules must retain JS bridge and Foreground Service
         proguard_text = PROGUARD.read_text(encoding="utf-8")
         self.assertIn("com.feurtube.app.web.FeurTubeJsBridge", proguard_text)
         self.assertIn("@android.webkit.JavascriptInterface", proguard_text)
+        self.assertIn("com.feurtube.app.service.BackgroundPlaybackService", proguard_text)
 
         log_text = DEPLOYMENT_LOG.read_text(encoding="utf-8")
         for required_marker in (
             "resolve_release.py",
             "generate_changelog.py",
+            "BackgroundPlaybackService",
             "EXECUTED",
             "AUTOMATED_BY_GITFLOW",
             "MANUAL_HANDOFF_REQUIRED",
             "Human Approval Gate #2",
+            "SM-01",
+            "SM-11",
             "Rollback",
         ):
             self.assertIn(
@@ -215,10 +196,10 @@ class TestDevOpsWorkflowContracts(unittest.TestCase):
 
     def test_release_workflow_two_job_post_pr_architecture_and_helpers(self) -> None:
         release_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
-        jobs = _parse_workflow_jobs_and_needs(release_text)
+        jobs = parse_workflow_jobs(release_text)
         self.assertEqual(set(jobs.keys()), {"prepare", "release"})
-        self.assertEqual(jobs["prepare"], [])
-        self.assertEqual(jobs["release"], ["prepare"])
+        self.assertEqual(jobs["prepare"]["needs"], [])
+        self.assertEqual(jobs["release"]["needs"], ["prepare"])
         self.assertIn("pull_request:", release_text)
         self.assertIn("types: [closed]", release_text)
         self.assertIn("github.event.pull_request.merged", release_text)

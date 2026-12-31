@@ -27,6 +27,22 @@ class FeurWebView @JvmOverloads constructor(
             super.onWindowVisibilityChanged(visibility)
         }
     }
+
+    override fun dispatchWindowVisibilityChanged(visibility: Int) {
+        if (backgroundPlaybackEnabled && visibility != View.VISIBLE) {
+            super.dispatchWindowVisibilityChanged(View.VISIBLE)
+        } else {
+            super.dispatchWindowVisibilityChanged(visibility)
+        }
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        if (backgroundPlaybackEnabled && visibility != View.VISIBLE) {
+            super.onVisibilityChanged(changedView, View.VISIBLE)
+        } else {
+            super.onVisibilityChanged(changedView, visibility)
+        }
+    }
 }
 
 class FeurTubeJsBridge(

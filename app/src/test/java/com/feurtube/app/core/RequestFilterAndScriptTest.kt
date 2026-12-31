@@ -95,6 +95,13 @@ class RequestFilterAndScriptTest {
         assertTrue(script.contains("'play', 'playing', 'pause', 'ended', 'emptied', 'error', 'abort'"))
         assertTrue(script.contains("visibilitychange"))
         assertTrue(script.contains("visibilityState"))
+        assertTrue(script.contains("'timeupdate'"))
+        assertTrue(script.contains("'webkitvisibilitychange'"))
+        assertTrue(script.contains("'pagehide'"))
+        assertTrue(script.contains("'blur'"))
+        assertTrue(script.contains("'freeze'"))
+        assertTrue(script.contains("__feurtubeNotifyBackgroundTransition"))
+        assertTrue(script.contains("__feurtubeMediaAction"))
     }
 
     @Test
