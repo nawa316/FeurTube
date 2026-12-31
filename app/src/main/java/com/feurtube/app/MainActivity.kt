@@ -13,6 +13,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -32,6 +33,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.feurtube.app.core.FeurConfig
 import com.feurtube.app.core.NavTab
 import com.feurtube.app.core.NavigationDecision
+import com.feurtube.app.core.PlaybackWakeController
 import com.feurtube.app.core.RequestFilter
 import com.feurtube.app.core.SharedPreferencesStore
 import com.feurtube.app.core.Surface
@@ -49,6 +51,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var config: FeurConfig
     private lateinit var timerManager: UnlockTimerManager
+    private lateinit var playbackWakeController: PlaybackWakeController
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var chromeContainer: LinearLayout
@@ -75,6 +78,9 @@ class MainActivity : AppCompatActivity() {
         val store = SharedPreferencesStore(prefs)
         config = FeurConfig(store)
         timerManager = UnlockTimerManager(store)
+        playbackWakeController = PlaybackWakeController(
+            onKeepScreenOnChanged = { keepOn -> applyKeepScreenOn(keepOn) },
+        )
 
         setupWindow()
         buildUi()
@@ -106,20 +112,37 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         floatingTimerPill.refresh()
+        playbackWakeController.onActivityResumed()
         webView.onResume()
+        webView.evaluateJavascript(
+            "if (window.__feurtubeSyncPlayback) window.__feurtubeSyncPlayback(true);",
+            null,
+        )
     }
 
     override fun onPause() {
         super.onPause()
-        if (!config.snapshot().backgroundPlayback) {
+        val backgroundPlayback = config.snapshot().backgroundPlayback
+        playbackWakeController.onActivityPaused(backgroundPlayback = backgroundPlayback)
+        if (!backgroundPlayback) {
             webView.onPause()
         }
     }
 
     override fun onDestroy() {
+        playbackWakeController.onDestroy()
         floatingTimerPill.stop()
+        webView.removeJavascriptInterface("FeurTubeBridge")
         webView.destroy()
         super.onDestroy()
+    }
+
+    private fun applyKeepScreenOn(keepOn: Boolean) {
+        if (keepOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
     }
 
     private fun setupWindow() {
@@ -414,6 +437,9 @@ class MainActivity : AppCompatActivity() {
                     val surface = Surface.fromKey(key) ?: return@FeurTubeJsBridge
                     handleBlockedSurface(surface)
                 },
+                onPlaybackStateChangedCallback = { playing ->
+                    playbackWakeController.onPlaybackStateChanged(playing)
+                },
             ),
             "FeurTubeBridge",
         )
@@ -460,6 +486,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                playbackWakeController.onPageNavigationStarted()
                 injectFeurTubeScript()
             }
 
@@ -492,6 +519,7 @@ class MainActivity : AppCompatActivity() {
                 fullscreenContainer.visibility = View.VISIBLE
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 setImmersiveMode(true)
+                playbackWakeController.onFullscreenChanged(true)
             }
 
             override fun onHideCustomView() {
@@ -696,10 +724,12 @@ class MainActivity : AppCompatActivity() {
         blockedTitle.text = title
         blockedMessage.text = message
         blockedOverlay.visibility = View.VISIBLE
+        playbackWakeController.onBlockedOverlayVisibilityChanged(true)
     }
 
     private fun hideBlockedOverlay() {
         blockedOverlay.visibility = View.GONE
+        playbackWakeController.onBlockedOverlayVisibilityChanged(false)
     }
 
     private fun updateSettingsBadge() {
@@ -716,6 +746,7 @@ class MainActivity : AppCompatActivity() {
         customViewCallback = null
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         setImmersiveMode(false)
+        playbackWakeController.onFullscreenChanged(false)
     }
 
     private fun setImmersiveMode(enabled: Boolean) {
